@@ -16,6 +16,9 @@ static NSString * const SDVDErrorDomain = @"SimpleDisplay";
 /// 本工具创建的虚拟屏使用该 vendorID（'SD'），重扫时据此排除。
 static const unsigned int kSDVendorID = 0x5344;
 
+/// 本进程当前持有的虚拟屏。兜底清理仅解除指向该虚拟屏的镜像，不涉及其他显示器。
+static CGDirectDisplayID sSDOwnedVirtualDisplayID = 0;
+
 #pragma mark - 自身可执行路径 / 子进程
 
 static const char *SDExecutablePath(void) {
@@ -65,18 +68,21 @@ static NSData *SDRunSelf(NSString *a1, NSString *a2) {
     return buf.length ? buf : nil;
 }
 
-/// 读某块屏「当前模式」的点宽 / 像素宽。自检 2× 背板用。
-static BOOL SDProbeCurrentMode(CGDirectDisplayID vid, size_t *pointW, size_t *pixelW) {
+/// 读取指定显示器的当前模式：点宽、像素宽、刷新率。用于自检 2× 背板与刷新率。
+static BOOL SDProbeCurrentMode(CGDirectDisplayID vid, size_t *pointW, size_t *pixelW, double *hz) {
     NSData *d = SDRunSelf(@"--probe", [NSString stringWithFormat:@"%u", vid]);
     if (!d) return NO;
     NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
     if (!s) return NO;
 
     size_t mw = 0, pw = 0;
-    if (sscanf(s.UTF8String, "%zu %zu", &mw, &pw) != 2) return NO;
-    if (mw == 0) return NO;
+    double mhz = 0;
+    // 刷新率为新增的第三列，旧版本子进程只输出两列，按实际读到的列数判断
+    int got = sscanf(s.UTF8String, "%zu %zu %lf", &mw, &pw, &mhz);
+    if (got < 2 || mw == 0) return NO;
     if (pointW) *pointW = mw;
     if (pixelW) *pixelW = pw;
+    if (hz) *hz = got >= 3 ? mhz : 0;
     return YES;
 }
 
@@ -121,7 +127,7 @@ static CGDisplayModeRef SDCopyAlignedMode(CGDirectDisplayID did, double wantHz) 
 
 #pragma mark - 建屏 / 等待
 
-/// 建一块虚拟屏并申请一组点尺寸（统一 hiDPI）。
+/// 创建一块虚拟屏并申请一组点尺寸（统一 hiDPI）。
 ///
 /// 像素上限按候选中的最大尺寸计算：5K 屏点宽 5120 需要 10240 背板，
 /// 6K 点宽 6016 需要 12032。
@@ -159,7 +165,7 @@ static CGVirtualDisplay *SDMakeVirtualDisplay(CGDirectDisplayID physID,
     d.maxPixelsHigh = needH;
     d.sizeInMillimeters = CGDisplayScreenSize(physID);
     d.vendorID = kSDVendorID;             // 'SD'：标识本工具创建的屏
-    d.productID = physID;                 // 每块屏唯一，避免多屏时冲突
+    d.productID = physID;                 // 取物理屏 ID，多屏时互不冲突
     d.serialNum = physID;
     d.queue = dispatch_get_main_queue();
 
@@ -177,7 +183,7 @@ static CGVirtualDisplay *SDMakeVirtualDisplay(CGDirectDisplayID physID,
     if (![vd applySettings:st]) {
         if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:3
                                             userInfo:@{NSLocalizedDescriptionKey:
-                          @"applySettings 返回 NO。系统拒绝了这组模式。"}];
+                          @"applySettings 返回 NO，系统拒绝该组模式。"}];
         return nil;
     }
     return vd;
@@ -273,7 +279,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     int result = -1;
     for (int i = 0; i < 12; i++) {
         size_t pointW = 0, pixelW = 0;
-        if (SDProbeCurrentMode(vid, &pointW, &pixelW)) {
+        if (SDProbeCurrentMode(vid, &pointW, &pixelW, NULL)) {
             result = (pointW == (size_t)w && pixelW == (size_t)w * 2) ? 1 : 0;
             break;
         }
@@ -290,7 +296,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
                                              refreshRate:(double)hz {
     if (![self isPrivateAPIAvailable] || candidates.count == 0) return @[];
 
-    // 逐个尺寸建屏探测：虚拟屏的模式表无法枚举（CGDisplayCopyAllDisplayModes 返回空），
+    // 逐档建屏探测：虚拟屏的模式表无法枚举（CGDisplayCopyAllDisplayModes 返回空），
     // 只能读取「当前模式」判断该尺寸是否获得 2× 背板。
     // 单档耗时约 1~2 秒，仅在主动检测时全量执行，其余情况读取缓存。
     NSMutableArray<NSValue *> *ok = [NSMutableArray array];
@@ -321,10 +327,17 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         return NO;
     }
 
-    [self teardown];
+    // 上一套配置必须先彻底解除。镜像未解除即建屏，物理屏会先后指向两台虚拟屏，
+    // 显示配置事务在此状态下更容易失败，失败后画面会停留在不确定的模式上。
+    if (![self teardown]) {
+        if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:7
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                          @"旧的镜像未能解除，显示配置仍处于过渡态，请稍后重试。"}];
+        return NO;
+    }
     usleep(150 * 1000);
 
-    // 等物理屏从上次镜像里真正恢复（过渡态里立刻再镜像会返回 kCGErrorFailure / 1001）
+    // 等待物理屏从上次镜像中完全恢复（过渡态中立即重新镜像会返回 kCGErrorFailure / 1001）
     for (int i = 0; i < 25; i++) {
         if (CGDisplayIsActive(_physicalDisplayID) &&
             CGDisplayMirrorsDisplay(_physicalDisplayID) == kCGNullDirectDisplay) break;
@@ -333,13 +346,13 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     usleep(200 * 1000);
 
     // 记录被镜像前的原生像素尺寸。
-    // 成为 mirror slave 后模式表不再代表该屏自身，重扫时读取会得到虚拟屏的尺寸。
+    // 成为 mirror slave 后模式表不再代表该显示器自身，重扫时读取会得到虚拟屏的尺寸。
     // 首次应用时记录，后续沿用。
     if (_originalNative.width <= 0 || _originalNative.height <= 0) {
         _originalNative = [SDDisplayInfo nativePixelSizeForDisplay:_physicalDisplayID];
     }
 
-    // 记下物理屏此刻的原生模式（首次应用时）。对齐刷新率会改它，还原时要换回来。
+    // 记录物理屏当前的原生模式（首次应用时）。对齐刷新率会修改该模式，还原时需要恢复。
     if (!_savedPhysMode) {
         _savedPhysMode = CGDisplayCopyDisplayMode(_physicalDisplayID);
     }
@@ -349,7 +362,10 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     CGDisplayModeRef aligned = SDCopyAlignedMode(_physicalDisplayID, hz);
     if (aligned) {
         double exact = CGDisplayModeGetRefreshRate(aligned);
-        if (exact > 1.0) hz = exact;      // 沿用面板的精确刷新率，避免 99.86 与 100.00 之间的累积偏差
+        // 只在与目标刷新率接近时采用模式里的精确值，消除 99.86 与 100.00 之间的累积偏差。
+        // 无条件采用会将唤醒过渡态中的默认档（60Hz）当作目标值写入记录，
+        // 导致 100Hz 被静默降档且无法恢复。
+        if (exact > 1.0 && fabs(exact - hz) < 1.0) hz = exact;
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
             CGError me = CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, aligned, NULL);
@@ -370,16 +386,24 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
     _vd = vd;
     _virtualDisplayID = vd.displayID;
+    sSDOwnedVirtualDisplayID = _virtualDisplayID;
 
-    // 注册上线与模式生效都是异步的，合并成一次等待：能读到期望的 2× 模式即视为就绪。
+    // 上线注册与模式生效均为异步，合并为一次等待：读到期望的 2× 模式即视为就绪。
     // 自检：2× 背板是否存在
     if (![self verifyHiDPIExpectWidth:wantW]) {
         if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:4
                                             userInfo:@{NSLocalizedDescriptionKey:
-                          [NSString stringWithFormat:@"%u × %u 没能生成 2× 背板，系统会把它当成 1× 铺满屏幕。",
+                          [NSString stringWithFormat:@"%u × %u 未能生成 2× 背板，系统会按 1× 满屏显示。",
                            wantW, wantH]}];
         [self teardown];
         return NO;
+    }
+
+    // 系统可能不接受请求的刷新率而改用可用档位。记录实际生效值：记录与实测不一致时，
+    // isConfigurationIntact 会持续判定为失效，唤醒后进入重建循环。
+    double actualHz = 0;
+    if (SDProbeCurrentMode(_virtualDisplayID, NULL, NULL, &actualHz) && actualHz > 1.0) {
+        hz = actualHz;
     }
 
     // 镜像（带重试）
@@ -415,7 +439,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 - (BOOL)verifyHiDPIExpectWidth:(unsigned)wantW {
     for (int i = 0; i < 40; i++) {
         size_t pointW = 0, pixelW = 0;
-        if (SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW)) {
+        if (SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW, NULL)) {
             return (pointW == (size_t)wantW) && (pixelW == (size_t)wantW * 2);
         }
         usleep(80 * 1000);
@@ -425,7 +449,9 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
 #pragma mark - 自检
 
-- (BOOL)isConfigurationIntact {
+/// 虚拟屏本身是否仍为创建时的状态：在线、点尺寸一致、背板 2×、刷新率一致。
+/// 不检查镜像关系：唤醒后最常见的情形是虚拟屏仍在、镜像关系已丢失。
+- (BOOL)isVirtualDisplayIntact {
     if (!_active || _virtualDisplayID == kCGNullDirectDisplay) return NO;
 
     // 休眠期间系统可能把虚拟屏移出在线列表，唤醒时按新身份重新注册，
@@ -440,28 +466,62 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     }
     if (!online) return NO;
 
-    // 模式必须仍是记录的点尺寸，且背板为其两倍；掉回 1× 会让画面铺满而非 HiDPI。
+    // 模式必须仍为记录的点尺寸，且背板为其两倍；回落到 1× 会使画面满屏显示而非 HiDPI。
     size_t pointW = 0, pixelW = 0;
-    if (!SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW)) return NO;
+    if (!SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW, NULL)) return NO;
     if (pointW != (size_t)llround(_pointSize.width)) return NO;
     if (pixelW != pointW * 2) return NO;
 
-    // 刷新率也必须仍是记录值；掉档会让 master 与 slave 按不同频率刷新。
+    // 刷新率也必须仍为记录值；降档会使 master 与 slave 按不同频率刷新。
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(_virtualDisplayID);
     if (mode) {
         double measured = CGDisplayModeGetRefreshRate(mode);
         CGDisplayModeRelease(mode);
         if (measured > 1.0 && _refreshRate > 1.0 && fabs(measured - _refreshRate) > 0.6) return NO;
     }
-
-    // 物理屏必须仍镜像这块虚拟屏，否则它按自身模式输出，与虚拟屏不同步。
-    if (CGDisplayMirrorsDisplay(_physicalDisplayID) != _virtualDisplayID) return NO;
     return YES;
+}
+
+- (BOOL)isConfigurationIntact {
+    if (![self isVirtualDisplayIntact]) return NO;
+
+    // 物理屏必须仍镜像该虚拟屏，否则它按自身模式输出，与虚拟屏不同步。
+    return CGDisplayMirrorsDisplay(_physicalDisplayID) == _virtualDisplayID;
+}
+
+/// 虚拟屏本身正常、仅镜像关系丢失时，补建一次镜像。
+///
+/// 唤醒后系统重建显示管线时经常丢失镜像关系。此时整块重建耗时超过 5 秒，
+/// 期间物理屏没有同步源，画面会短暂变黑，甚至停留在无效时序上；
+/// 补建镜像仅涉及一次配置事务，耗时远低于重建。
+- (BOOL)repairMirror {
+    if (![self isVirtualDisplayIntact]) return NO;
+    if (CGDisplayMirrorsDisplay(_physicalDisplayID) == _virtualDisplayID) return YES;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) {
+            usleep(300 * 1000);
+            continue;
+        }
+        CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, _virtualDisplayID);
+        if (e == kCGErrorSuccess) {
+            e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        } else {
+            CGCancelDisplayConfiguration(cfg);
+        }
+        if (e == kCGErrorSuccess) {
+            usleep(200 * 1000);
+            if (CGDisplayMirrorsDisplay(_physicalDisplayID) == _virtualDisplayID) return YES;
+        }
+        usleep(400 * 1000);
+    }
+    return NO;
 }
 
 - (NSString *)configurationDiagnostic {
     size_t pointW = 0, pixelW = 0;
-    BOOL gotMode = SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW);
+    BOOL gotMode = SDProbeCurrentMode(_virtualDisplayID, &pointW, &pixelW, NULL);
 
     uint32_t n = 0;
     CGGetOnlineDisplayList(0, NULL, &n);
@@ -472,7 +532,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         if (ids[i] == _virtualDisplayID) { online = YES; break; }
     }
 
-    // 刷新率给出「实测/记录」两个值，便于区分是模式本身变了还是记录过期。
+    // 刷新率给出「实测/记录」两个值，便于区分是模式本身改变还是记录过期。
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(_virtualDisplayID);
     double measuredHz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
     if (mode) CGDisplayModeRelease(mode);
@@ -487,19 +547,51 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
 #pragma mark - 还原
 
-- (void)teardown {
-    if (_active) {
-        // 必须使用物理屏 ID：虚拟屏为主屏时 CGMainDisplayID() 返回虚拟屏，导致解除镜像的对象错误
+/// 解除物理屏对本虚拟屏的镜像，失败时按次数重试。
+///
+/// 显示配置事务在唤醒、切换分辨率等过渡态中会返回 kCGErrorFailure。
+/// 此时不能视为已还原：紧接着释放虚拟屏会使物理屏指向已销毁的 displayID，
+/// WindowServer 在随后的显示重配中会卡在 fence 上，直至被看门狗终止，画面全黑。
+- (BOOL)unmirrorVirtualDisplayWithRetries:(int)tries {
+    for (int i = 0; i < tries; i++) {
+        CGDirectDisplayID master = CGDisplayMirrorsDisplay(_physicalDisplayID);
+        if (master == kCGNullDirectDisplay) return YES;        // 无镜像关系
+        // 按 vendorID 判断而非比对缓存的 displayID：唤醒后系统可能更换虚拟屏的身份标识，
+        // 缓存值随之失效，只有按 vendorID 才能识别为本工具创建的虚拟屏。
+        if (![SDVirtualScreen isOurVirtualDisplay:master]) return YES;   // 非本工具创建，不处理
+
+        // 必须使用物理屏 ID：虚拟屏为主屏时 CGMainDisplayID() 返回虚拟屏，会解除错误的对象
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, kCGNullDirectDisplay);
-            CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, kCGNullDirectDisplay);
+            if (e == kCGErrorSuccess) {
+                e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+            }
+
+            if (e == kCGErrorSuccess) {
+                usleep(150 * 1000);
+                if (![SDVirtualScreen isOurVirtualDisplay:CGDisplayMirrorsDisplay(_physicalDisplayID)]) return YES;
+            }
         }
-        _active = NO;
+        usleep(250 * 1000);
     }
+    return ![SDVirtualScreen isOurVirtualDisplay:CGDisplayMirrorsDisplay(_physicalDisplayID)];
+}
+
+- (BOOL)teardown {
+    // 以 _vd 是否存在为判据：镜像事务已完成、_active 尚未置位的窗口期内，
+    // 仅依据 _active 会误判为从未建屏，直接释放虚拟屏将留下悬空镜像。
+    if (_vd && ![self unmirrorVirtualDisplayWithRetries:5]) {
+        // 镜像仍存在：保留虚拟屏，待后续时机（再次应用、下次唤醒、退出前）重试
+        return NO;
+    }
+    _active = NO;
     if (_vd) {
         _vd = nil;          // 释放即销毁虚拟屏
         _virtualDisplayID = 0;
+        sSDOwnedVirtualDisplayID = 0;
     }
 
     // 恢复对齐前的物理屏刷新率
@@ -517,14 +609,78 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
     _pointSize = CGSizeZero;
     _refreshRate = 0;
+    return YES;
 }
 
 - (void)dealloc {
-    [self teardown];
+    if (![self teardown]) {
+        // 对象即将销毁，镜像未解除时也只能释放虚拟屏；残留镜像由下次启动时的兜底清理收尾
+        _vd = nil;
+        sSDOwnedVirtualDisplayID = 0;
+    }
     if (_savedPhysMode) {
         CGDisplayModeRelease(_savedPhysMode);
         _savedPhysMode = NULL;
     }
+}
+
+#pragma mark - 残留镜像
+
+/// 一次性解除所有镜像到 master 的从属显示器，返回处理条数。
+static NSUInteger SDUnmirrorSlavesOf(CGDirectDisplayID master) {
+    if (master == kCGNullDirectDisplay) return 0;
+
+    uint32_t n = 0;
+    CGDirectDisplayID ids[32];
+    CGGetOnlineDisplayList(32, ids, &n);
+    if (n == 0) return 0;
+
+    NSMutableArray<NSNumber *> *slaves = [NSMutableArray array];
+    for (uint32_t i = 0; i < n; i++) {
+        if (CGDisplayMirrorsDisplay(ids[i]) == master) [slaves addObject:@(ids[i])];
+    }
+    if (slaves.count == 0) return 0;
+
+    CGDisplayConfigRef cfg = NULL;
+    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) return 0;
+    for (NSNumber *slave in slaves) {
+        CGConfigureDisplayMirrorOfDisplay(cfg, slave.unsignedIntValue, kCGNullDirectDisplay);
+    }
+    if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return 0;
+    }
+    return slaves.count;
+}
+
++ (NSUInteger)releaseDanglingMirrors {
+    // 主屏已离线：镜像指向的 displayID 不在在线列表中。强杀与崩溃后会残留此状态。
+    uint32_t n = 0;
+    CGDirectDisplayID ids[32];
+    CGGetOnlineDisplayList(32, ids, &n);
+
+    NSUInteger done = 0;
+    NSMutableSet<NSNumber *> *handled = [NSMutableSet set];
+    for (uint32_t i = 0; i < n; i++) {
+        CGDirectDisplayID master = CGDisplayMirrorsDisplay(ids[i]);
+        if (master == kCGNullDirectDisplay) continue;
+
+        BOOL masterOnline = NO;
+        for (uint32_t k = 0; k < n; k++) {
+            if (ids[k] == master) { masterOnline = YES; break; }
+        }
+        if (masterOnline) continue;                       // 在线主屏的镜像可能是用户自行配置的
+        if ([handled containsObject:@(master)]) continue; // 同一台离线主屏只处理一次
+        [handled addObject:@(master)];
+        done += SDUnmirrorSlavesOf(master);
+    }
+    return done;
+}
+
++ (NSUInteger)releaseOurMirrors {
+    CGDirectDisplayID mine = sSDOwnedVirtualDisplayID;
+    if (mine == 0) return 0;
+    return SDUnmirrorSlavesOf(mine);
 }
 
 @end

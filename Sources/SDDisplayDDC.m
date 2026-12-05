@@ -187,8 +187,8 @@ static NSError *SDDDCError(NSInteger code, NSString *reason) {
 
     usleep(50 * 1000);
 
-    // 显示器对 SET 也会返回一条消息。不读走它，命令缓冲会一直被占用，
-    // 后续 SET 将被静默丢弃（写入仍返回成功）。这里只做读空，不校验内容。
+    // 显示器对 SET 也会返回一条消息。若不读走，命令缓冲会一直被占用，
+    // 后续 SET 将被静默丢弃（写入仍返回成功）。此处仅读取至空，不校验内容。
     uint8_t reply[11] = { 0 };
     (void)_read(_service, kSDDDCChipAddress, kSDDDCDataAddress, reply, sizeof reply);
 

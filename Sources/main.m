@@ -4,13 +4,13 @@
 //
 //  用法：
 //    SimpleDisplay                        菜单栏常驻
-//    SimpleDisplay --apply W H [Hz] [ID]  启动即对某块屏应用（ID 缺省为主屏）
+//    SimpleDisplay --apply W H [Hz] [ID]  启动即对指定显示器应用（ID 缺省为主显示器）
 //    SimpleDisplay --selftest             执行建屏/拆除/重建自检
 //    SimpleDisplay --diagnose             打印环境报告，用于问题反馈
 //    SimpleDisplay --volume [0-100]       读取或设置显示器音量
 //    SimpleDisplay --login on|off         开启/关闭开机启动
 //    SimpleDisplay --login-status         打印开机启动状态
-//    SimpleDisplay --probe <displayID>    内部用：打印 "<点宽> <背板宽>"
+//    SimpleDisplay --probe <displayID>    内部用：打印 "<点宽> <背板宽> <刷新率>"
 //    SimpleDisplay --modes <displayID>    内部用：逐行打印 "<点宽> <点高> <像素宽> <像素高>"
 //    SimpleDisplay --probe-size W H [ID]  内部用：单档检测，打印 2x / 1x / fail
 //    SimpleDisplay --probe-all <id>       内部用：逐档检测全部候选尺寸，结果写入缓存
@@ -42,7 +42,7 @@ static NSString *SDDisplayName(CGDirectDisplayID did) {
     return [NSString stringWithFormat:@"Display %u", did];
 }
 
-/// 打印单块屏的完整信息，用于问题报告。
+/// 打印单台显示器的完整信息，用于问题反馈。
 static void SDReportDisplay(CGDirectDisplayID did, BOOL withProbe) {
     CGSize native = [SDDisplayInfo nativePixelSizeForDisplay:did];
 
@@ -95,7 +95,7 @@ static void SDReportDisplay(CGDirectDisplayID did, BOOL withProbe) {
 
         if (withProbe) {
             double hz = info.refreshRates.count ? info.refreshRates.lastObject.doubleValue : 60.0;
-            printf("  probing       : %lu sizes @ %.2fHz（每档约 1-2 秒）\n",
+            printf("  probing       : %lu sizes @ %.2fHz（每档约 1~2 秒）\n",
                    (unsigned long)info.pointSizes.count, hz);
             fflush(stdout);
 
@@ -155,7 +155,7 @@ static int SDRunDiagnose(BOOL withProbe) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        setvbuf(stdout, NULL, _IONBF, 0);   // 自检/日志要即时可见
+        setvbuf(stdout, NULL, _IONBF, 0);   // 自检与日志需即时可见
         // 子进程探针，需先于任何 UI 初始化返回。
         // 创建虚拟屏的进程内，CGDisplayCopyDisplayMode 返回 NULL，
         // CGDisplayPixelsWide 首帧返回点宽、重建时返回 0，无法判断 2× 背板是否存在。
@@ -163,10 +163,11 @@ int main(int argc, const char *argv[]) {
             CGDirectDisplayID did = (CGDirectDisplayID)atoi(argv[2]);
             CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
             if (m) {
-                printf("%zu %zu\n", CGDisplayModeGetWidth(m), CGDisplayModeGetPixelWidth(m));
+                printf("%zu %zu %.2f\n", CGDisplayModeGetWidth(m), CGDisplayModeGetPixelWidth(m),
+                       CGDisplayModeGetRefreshRate(m));
                 CGDisplayModeRelease(m);
             } else {
-                printf("0 0\n");
+                printf("0 0 0\n");
             }
             fflush(stdout);
             return 0;
@@ -217,7 +218,7 @@ int main(int argc, const char *argv[]) {
                 int r = [SDVirtualScreen probeSizeIsHiDPI:s forPhysicalDisplay:did refreshRate:hz];
                 printf("%u %u %d\n",
                        (unsigned)llround(s.width), (unsigned)llround(s.height), r);
-                fflush(stdout);   // 父进程是流式读的，必须逐行刷
+                fflush(stdout);   // 父进程按流读取，必须逐行刷新
                 if (r != -1 && !noCache) {
                     [[SDProbeCache shared] setResult:(SDProbeResult)r forDisplay:did size:s];
                 }

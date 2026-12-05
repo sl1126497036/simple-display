@@ -29,7 +29,7 @@
 
 /// 显示器身份由 vendor、model 与面板原生像素组成。
 /// displayID 随插拔与重启变化，单独使用会使记录失效；
-/// 仅用 vendor+model 无法区分同型号的两块屏。
+/// 仅用 vendor+model 无法区分同型号的两台显示器。
 static NSString *SDDisplayKey(CGDirectDisplayID did) {
     uint32_t vendor = CGDisplayVendorNumber(did);
     uint32_t model  = CGDisplayModelNumber(did);

@@ -1,6 +1,6 @@
 //
 //  SDDisplayInfo.h
-//  一块物理显示器的静态信息与「可选点尺寸 / 刷新率」推导。
+//  一台物理显示器的静态信息与「可选点尺寸 / 刷新率」推导。
 //  全部按显示器自身的像素尺寸与宽高比推导，不假设任何固定分辨率。
 //
 
@@ -22,9 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double aspectRatio;
 /// 宽高比标签（"21:9" 或 "2.39:1"）
 @property (nonatomic, readonly, copy) NSString *aspectLabel;
-/// 候选「点尺寸」（CGSize 装箱），按面积从大到小。已按本屏宽高比过滤。
+/// 候选「点尺寸」（CGSize 装箱），按面积从大到小。已按该显示器宽高比过滤。
 @property (nonatomic, readonly, copy) NSArray<NSValue *> *pointSizes;
-/// 本屏实际支持的全部刷新率（升序、去重）
+/// 该显示器实际支持的全部刷新率（升序、去重）
 @property (nonatomic, readonly, copy) NSArray<NSNumber *> *refreshRates;
 /// 是否主屏
 @property (nonatomic, readonly) BOOL isMain;
@@ -43,7 +43,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 取不到则返回 nil（显示器可能刚被拔掉）。
 + (nullable instancetype)infoWithDisplayID:(CGDirectDisplayID)did;
 
-/// @param override 非 CGSizeZero 时直接采用（该屏正被镜像、模式表不再代表自身时使用）
+/// @param override 非 CGSizeZero 时直接采用（该显示器正被镜像、模式表不再代表自身时使用）
 + (nullable instancetype)infoWithDisplayID:(CGDirectDisplayID)did
                           nativePixelSize:(CGSize)override;
 
