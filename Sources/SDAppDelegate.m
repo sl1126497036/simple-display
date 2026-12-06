@@ -245,11 +245,8 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    if (!_terminating) {
-        _terminating = YES;
-        [self turnOff];
-    }
-    // teardown 内部为有界重试，不会长时间阻塞退出流程
+    // 还原统一交由 applicationWillTerminate 执行。此处在退出流程中再次调用 turnOff，
+    // 会与随后的一次还原叠加为两次显示配置提交，每提交一次画面就要重新同步一次。
     return NSTerminateNow;
 }
 

@@ -125,6 +125,22 @@ static CGDisplayModeRef SDCopyAlignedMode(CGDirectDisplayID did, double wantHz) 
     return (CGDisplayModeRef)CFRetain(best);
 }
 
+/// 两个模式是否表示同一像素尺寸与刷新率。
+///
+/// 模式引用不同、画面参数一致时，切换没有视觉收益，链路却要重新同步一次，
+/// 表现为一次黑屏或闪烁。重建与还原路径都以该判定跳过这类无效切换。
+static BOOL SDModesEquivalent(CGDisplayModeRef a, CGDisplayModeRef b) {
+    if (!a || !b) return NO;
+
+    size_t aw = CGDisplayModeGetPixelWidth(a), ah = CGDisplayModeGetPixelHeight(a);
+    size_t bw = CGDisplayModeGetPixelWidth(b), bh = CGDisplayModeGetPixelHeight(b);
+    if (aw == 0 || ah == 0) { aw = CGDisplayModeGetWidth(a); ah = CGDisplayModeGetHeight(a); }
+    if (bw == 0 || bh == 0) { bw = CGDisplayModeGetWidth(b); bh = CGDisplayModeGetHeight(b); }
+    if (aw != bw || ah != bh) return NO;
+
+    return fabs(CGDisplayModeGetRefreshRate(a) - CGDisplayModeGetRefreshRate(b)) < 0.6;
+}
+
 #pragma mark - 建屏 / 等待
 
 /// 创建一块虚拟屏并申请一组点尺寸（统一 hiDPI）。
@@ -366,17 +382,26 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         // 无条件采用会将唤醒过渡态中的默认档（60Hz）当作目标值写入记录，
         // 导致 100Hz 被静默降档且无法恢复。
         if (exact > 1.0 && fabs(exact - hz) < 1.0) hz = exact;
-        CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            CGError me = CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, aligned, NULL);
-            if (me == kCGErrorSuccess) {
-                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-            } else {
-                CGCancelDisplayConfiguration(cfg);
+
+        // 物理屏已处于同一像素尺寸与刷新率时跳过设置：重建期间这次切换没有收益，
+        // 只会让链路多同步一次。
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(_physicalDisplayID);
+        BOOL equivalent = SDModesEquivalent(cur, aligned);
+        if (cur) CGDisplayModeRelease(cur);
+
+        if (!equivalent) {
+            CGDisplayConfigRef cfg = NULL;
+            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                CGError me = CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, aligned, NULL);
+                if (me == kCGErrorSuccess) {
+                    CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                } else {
+                    CGCancelDisplayConfiguration(cfg);
+                }
             }
+            usleep(200 * 1000);
         }
         CGDisplayModeRelease(aligned);
-        usleep(200 * 1000);
     }
 
     CGVirtualDisplay *vd = SDMakeVirtualDisplay(_physicalDisplayID,
@@ -562,20 +587,31 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
         // 必须使用物理屏 ID：虚拟屏为主屏时 CGMainDisplayID() 返回虚拟屏，会解除错误的对象
         CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, kCGNullDirectDisplay);
-            if (e == kCGErrorSuccess) {
-                e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-            } else {
-                CGCancelDisplayConfiguration(cfg);
-            }
-
-            if (e == kCGErrorSuccess) {
-                usleep(150 * 1000);
-                if (![SDVirtualScreen isOurVirtualDisplay:CGDisplayMirrorsDisplay(_physicalDisplayID)]) return YES;
-            }
+        if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) {
+            usleep(250 * 1000);
+            continue;                                          // 事务无法开始，稍后重试
         }
-        usleep(250 * 1000);
+
+        CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, kCGNullDirectDisplay);
+        if (e == kCGErrorSuccess) {
+            e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        } else {
+            CGCancelDisplayConfiguration(cfg);
+        }
+        if (e != kCGErrorSuccess) {
+            usleep(250 * 1000);
+            continue;                                          // 提交失败，重新尝试
+        }
+
+        // 提交成功后只轮询结果，不重复提交。过渡态中镜像关系的枚举可能滞后，
+        // 此时再次提交会让显示配置反复重估，每次重估都会让画面重新同步一次，
+        // 表现为连续闪烁。
+        for (int k = 0; k < 10; k++) {
+            usleep(50 * 1000);
+            CGDirectDisplayID now = CGDisplayMirrorsDisplay(_physicalDisplayID);
+            if (now == kCGNullDirectDisplay || ![SDVirtualScreen isOurVirtualDisplay:now]) return YES;
+        }
+        // 轮询期内仍未生效，交由下一轮事务。
     }
     return ![SDVirtualScreen isOurVirtualDisplay:CGDisplayMirrorsDisplay(_physicalDisplayID)];
 }
@@ -594,16 +630,30 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         sSDOwnedVirtualDisplayID = 0;
     }
 
-    // 恢复对齐前的物理屏刷新率
+    // 恢复对齐前的物理屏模式。
+    // 镜像解除后 WindowServer 已按持久化布局完成一次重配，当前模式通常已回到原生档位；
+    // 此时再次设置会发生第二次模式切换，表现为关闭或意外退出后的闪烁。
+    // 保存的是模式引用，长时间运行后可能失效，设置前按像素尺寸与刷新率重新解析。
     if (_savedPhysMode) {
-        usleep(200 * 1000);
-        CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            if (CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, _savedPhysMode, NULL) == kCGErrorSuccess) {
-                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-            } else {
-                CGCancelDisplayConfiguration(cfg);
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(_physicalDisplayID);
+        BOOL equivalent = SDModesEquivalent(cur, _savedPhysMode);
+        if (cur) CGDisplayModeRelease(cur);
+
+        if (!equivalent) {
+            double wantHz = CGDisplayModeGetRefreshRate(_savedPhysMode);
+            CGDisplayModeRef target = SDCopyAlignedMode(_physicalDisplayID, wantHz);
+            if (target && SDModesEquivalent(target, _savedPhysMode)) {
+                usleep(200 * 1000);
+                CGDisplayConfigRef cfg = NULL;
+                if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                    if (CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, target, NULL) == kCGErrorSuccess) {
+                        CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                    } else {
+                        CGCancelDisplayConfiguration(cfg);
+                    }
+                }
             }
+            if (target) CGDisplayModeRelease(target);
         }
     }
 
