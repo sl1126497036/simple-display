@@ -134,6 +134,7 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 
     dispatch_source_t _signalSource;  // SIGTERM/SIGINT/SIGHUP → 主队列还原
     BOOL _terminating;                // 已进入退出流程，避免重复还原
+    NSString *_notice;                // 最近一次操作的失败提示，显示在菜单顶部
 }
 
 #pragma mark - 生命周期
@@ -235,25 +236,33 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
     dispatch_resume(_signalSource);
 }
 
-/// 收到终止信号：先按正常流程还原显示，再退出。
+/// 收到终止信号：交给正常退出流程，由 applicationShouldTerminate 决定能否退出。
 - (void)shutdownFromSignal {
     if (_terminating) return;
     _terminating = YES;
     fprintf(stderr, "[SimpleDisplay] 收到终止信号，正在还原显示配置\n");
-    [self turnOff];
     [NSApp terminate:nil];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    // 还原统一交由 applicationWillTerminate 执行。此处在退出流程中再次调用 turnOff，
-    // 会与随后的一次还原叠加为两次显示配置提交，每提交一次画面就要重新同步一次。
+    // 退出会销毁虚拟屏。镜像未解除时物理屏随即悬空，WindowServer 在随后的显示重配中
+    // 停滞，直到看门狗终止进程（表现为全屏黑、会话注销、只能硬重启）。
+    // 因此退出前先完成还原；显示服务已无响应或镜像无法解除时取消退出，保持进程运行。
+    if (_screen && ![_screen teardown]) {
+        _terminating = NO;
+        fprintf(stderr, "[SimpleDisplay] 镜像未能解除，取消退出\n");
+        _notice = [SDVirtualScreen isDisplayServiceStalled]
+                ? @"WindowServer 已无响应，已取消退出。请直接重启电脑。"
+                : @"镜像未能解除，已取消退出。稍后可再次尝试退出。";
+        [self rebuildMenu];
+        return NSTerminateCancel;
+    }
     return NSTerminateNow;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
-    [self turnOff];
-    // 最后一道兜底：turnOff 失败时仍需解除指向虚拟屏的镜像
-    [SDVirtualScreen releaseOurMirrors];
+    // 显示配置的还原已在 applicationShouldTerminate 中完成，此处不再提交事务：
+    // 此时虚拟屏已拆除，重复提交只会重新同步一次显示链路。
     CGDisplayRemoveReconfigurationCallback(SDReconfigCallback, (__bridge void *)self);
     [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
 }
@@ -518,14 +527,19 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     _prefHz = hz;
 
     NSError *err = nil;
-    if (![_screen applyPointSize:size refreshRate:hz error:&err]) {
+    // 唤醒恢复使用强制重建：休眠后即使自检通过，系统也已重建过显示管线，
+    // 重建过程本身即恢复手段。
+    if (![_screen applyPointSize:size refreshRate:hz force:_wakeRecovering error:&err]) {
         fprintf(stderr, "APPLY FAIL: %s\n", err.localizedDescription.UTF8String);
         // code 4 = 未获得 2× 背板。该结论对「该显示器 + 该尺寸」成立，
         // 记录后该尺寸不再列出。
         if (err.code == 4) {
             [[SDProbeCache shared] setResult:SDProbeResultDegraded forDisplay:physID size:size];
         }
-        if (_restoring || _wakeRecovering) {
+        if (err.code == 8) {
+            // 显示服务已无响应：不再重试，不弹出对话框，只在菜单里提示重启。
+            [self showAlert:err.localizedDescription info:@""];
+        } else if (_restoring || _wakeRecovering) {
             // 自动恢复与唤醒恢复失败均不弹窗，仅在状态行提示。
             _restoreFailure = _wakeRecovering ? @"唤醒后恢复失败，请手动选择"
                                               : @"上次的尺寸无法应用，请手动选择";
@@ -542,6 +556,7 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
         _lastGoodHz = _screen.refreshRate;
         _lastGoodPhysID = physID;
         _restoreFailure = nil;
+        _notice = nil;
         // 虚拟屏已重建，本次唤醒不再重试。
         _rebuildOnWake = NO;
         _wakeBuildRetries = 0;
@@ -550,6 +565,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 }
 
 - (void)turnOff {
+    if ([SDVirtualScreen isDisplayServiceStalled]) {
+        fprintf(stderr, "[SimpleDisplay] 显示服务无响应，跳过解除镜像\n");
+        return;
+    }
     if (![_screen teardown] && _screen.active) {
         // 镜像未解除。保留当前状态，待后续时机重试；此处不能视为已关闭，
         // 否则后续重建会在仍处于镜像状态的物理屏上继续操作。
@@ -565,17 +584,14 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 
 #pragma mark - 提示
 
+/// 提示写入 stderr 并显示在菜单顶部，不弹出模态对话框。
+/// 显示配置失败时 WindowServer 可能已无响应：NSAlert 加载图标会触发 IconServices 失效，
+/// runModal 还会阻塞主线程。
 - (void)showAlert:(NSString *)title info:(NSString *)info {
-    if (gSDRequestSelfTest) {
-        fprintf(stderr, "ALERT: %s | %s\n", title.UTF8String, info.UTF8String);
-        return;
-    }
-    NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = title;
-    a.informativeText = info;
-    a.alertStyle = NSAlertStyleWarning;
-    [a addButtonWithTitle:@"好"];
-    [a runModal];
+    fprintf(stderr, "ALERT: %s%s%s\n", title.UTF8String,
+            info.length ? " | " : "", info.length ? info.UTF8String : "");
+    _notice = info.length ? [NSString stringWithFormat:@"%@：%@", title, info] : title;
+    [self rebuildMenu];
 }
 
 - (void)showError:(NSString *)msg {
@@ -730,6 +746,7 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 #pragma mark - 菜单
 
 - (NSString *)statusText {
+    if ([SDVirtualScreen isDisplayServiceStalled]) return @"显示服务无响应，请重启电脑";
     if (_probing) return @"正在检测可用尺寸…";
     if (!_info) return @"未检测到显示器";
     if (!_screen.active) {
@@ -828,9 +845,32 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     NSMenu *menu = [[NSMenu alloc] init];
     menu.delegate = self;
 
+    if ([SDVirtualScreen isDisplayServiceStalled]) {
+        // 显示服务已无响应：不再提供任何会提交显示配置事务的入口，
+        // 退出同样会在 applicationShouldTerminate 中取消，菜单只保留提示。
+        NSMenuItem *st = [[NSMenuItem alloc] initWithTitle:@"显示服务无响应，请重启电脑"
+                                                    action:nil keyEquivalent:@""];
+        st.enabled = NO;
+        [menu addItem:st];
+        NSMenuItem *hint = [[NSMenuItem alloc] initWithTitle:@"请勿退出本应用，直接重启电脑"
+                                                      action:nil keyEquivalent:@""];
+        hint.enabled = NO;
+        [menu addItem:hint];
+        _statusItem.menu = menu;
+        _statusItem.button.image = [self statusBarIconActive:_screen.active];
+        return;
+    }
+
     NSMenuItem *st = [[NSMenuItem alloc] initWithTitle:[self statusText] action:nil keyEquivalent:@""];
     st.enabled = NO;
     [menu addItem:st];
+
+    if (_notice.length > 0) {
+        NSMenuItem *notice = [[NSMenuItem alloc] initWithTitle:_notice action:nil keyEquivalent:@""];
+        notice.enabled = NO;
+        [menu addItem:notice];
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
 
     // 私有 API 缺失时在菜单中提示
     if (![SDVirtualScreen isPrivateAPIAvailable]) {

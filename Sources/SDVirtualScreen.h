@@ -48,7 +48,15 @@ NS_ASSUME_NONNULL_BEGIN
                                              refreshRate:(double)hz;
 
 /// 应用一组点尺寸 + 刷新率。失败时返回 NO 并给出原因，屏幕状态保持原样。
-- (BOOL)applyPointSize:(CGSize)size refreshRate:(double)hz error:(NSError **)error;
+/// 当前已是同一档位且配置完整时直接返回 YES，不重建；force 为 YES 时跳过该判断
+/// （休眠唤醒后需要强制重建一次）。返回 NO 且 error.code == 8 表示显示服务已无响应，
+/// 此后的配置操作都不会生效。
+- (BOOL)applyPointSize:(CGSize)size refreshRate:(double)hz force:(BOOL)force error:(NSError **)error;
+
+/// 显示配置事务超时后置位：WindowServer 的显示线程已无响应。
+/// 置位期间不再提交任何显示配置事务，调用方也不应退出进程（退出会销毁虚拟屏，
+/// 留下悬空镜像）；只能由用户重启电脑恢复。
++ (BOOL)isDisplayServiceStalled;
 
 /// 解除镜像并销毁虚拟屏（幂等）。
 /// 返回 NO 表示镜像未能解除，此时保留虚拟屏：先释放虚拟屏会使物理屏指向

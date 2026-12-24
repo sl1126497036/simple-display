@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static NSString * const SDVDErrorDomain = @"SimpleDisplay";
 
@@ -18,6 +19,70 @@ static const unsigned int kSDVendorID = 0x5344;
 
 /// 本进程当前持有的虚拟屏。兜底清理仅解除指向该虚拟屏的镜像，不涉及其他显示器。
 static CGDirectDisplayID sSDOwnedVirtualDisplayID = 0;
+
+/// 单次显示配置事务的等待上限（秒）。正常事务在 1 秒内完成（实测 0.3~0.9 秒）；
+/// 超过该值说明 WindowServer 的显示线程已停滞，继续等待不会得到结果，
+/// 因此按显示服务无响应处理，并停止后续全部显示配置操作。
+static const NSTimeInterval kSDConfigTimeout = 4.0;
+
+/// 显示配置事务超时，不是 CGError 的合法取值，仅用于内部分支。
+static const CGError kSDConfigTimeoutError = (CGError)1009;
+
+/// applyPointSize 返回该错误码表示显示服务无响应，调用方应提示重启而不是重试。
+static const NSInteger kSDDisplayServiceStalledCode = 8;
+
+static dispatch_queue_t sSDConfigQueue;
+static BOOL sSDDisplayServiceStalled = NO;
+
+static void SDEnsureConfigQueue(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sSDConfigQueue = dispatch_queue_create("pro.simpledisplay.displayconfig", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+static NSError *SDDisplayStalledError(void) {
+    return [NSError errorWithDomain:SDVDErrorDomain code:kSDDisplayServiceStalledCode
+                           userInfo:@{NSLocalizedDescriptionKey:
+        @"WindowServer 已无响应，已停止全部显示配置操作。请勿退出本应用，直接重启电脑。"}];
+}
+
+/// 在专用串行队列上执行一次显示配置事务，并限时等待结果。
+///
+/// WindowServer 显示线程停滞时 CGCompleteDisplayConfiguration 永不返回。
+/// 事务在专用队列上执行，调用方最多等待 kSDConfigTimeout 秒；超时后置位
+/// sSDDisplayServiceStalled，此后所有配置调用直接返回超时错误，不再提交新事务。
+/// configure 返回 kCGErrorSuccess 时提交事务，其余返回值取消事务并原样返回。
+static CGError SDCommitDisplayConfig(CGError (^configure)(CGDisplayConfigRef cfg)) {
+    if (sSDDisplayServiceStalled) return kSDConfigTimeoutError;
+    SDEnsureConfigQueue();
+
+    __block CGError result = kCGErrorFailure;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(sSDConfigQueue, ^{
+        CGDisplayConfigRef cfg = NULL;
+        CGError e = CGBeginDisplayConfiguration(&cfg);
+        if (e == kCGErrorSuccess) {
+            e = configure(cfg);
+            if (e == kCGErrorSuccess) {
+                e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+            }
+        }
+        result = e;
+        dispatch_semaphore_signal(done);
+    });
+
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW,
+                                                    (int64_t)(kSDConfigTimeout * NSEC_PER_SEC))) != 0) {
+        sSDDisplayServiceStalled = YES;
+        fprintf(stderr, "[SimpleDisplay] 显示配置事务 %.0f 秒未返回，判定 WindowServer 无响应，"
+                        "停止全部显示配置操作\n", kSDConfigTimeout);
+        return kSDConfigTimeoutError;
+    }
+    return result;
+}
 
 #pragma mark - 自身可执行路径 / 子进程
 
@@ -240,6 +305,8 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     return self;
 }
 
++ (BOOL)isDisplayServiceStalled { return sSDDisplayServiceStalled; }
+
 - (CGDirectDisplayID)virtualDisplayID { return _virtualDisplayID; }
 - (BOOL)active { return _active; }
 - (CGSize)pointSize { return _pointSize; }
@@ -326,7 +393,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
 #pragma mark - 应用
 
-- (BOOL)applyPointSize:(CGSize)size refreshRate:(double)hz error:(NSError **)error {
+- (BOOL)applyPointSize:(CGSize)size refreshRate:(double)hz force:(BOOL)force error:(NSError **)error {
     unsigned wantW = (unsigned)llround(size.width);
     unsigned wantH = (unsigned)llround(size.height);
 
@@ -343,11 +410,27 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         return NO;
     }
 
+    if (sSDDisplayServiceStalled) {
+        if (error) *error = SDDisplayStalledError();
+        return NO;
+    }
+
+    // 已是目标配置且状态完整时跳过整轮拆除重建：重建需要提交 4~5 次显示配置事务，
+    // 每次都会重新同步显示链路，重复选择同一档位不应触发。
+    if (!force && _active && _vd &&
+        (unsigned)llround(_pointSize.width) == wantW &&
+        (unsigned)llround(_pointSize.height) == wantH &&
+        fabs(_refreshRate - hz) < 0.6 &&
+        [self isConfigurationIntact]) {
+        return YES;
+    }
+
     // 上一套配置必须先彻底解除。镜像未解除即建屏，物理屏会先后指向两台虚拟屏，
     // 显示配置事务在此状态下更容易失败，失败后画面会停留在不确定的模式上。
     if (![self teardown]) {
-        if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:7
-                                            userInfo:@{NSLocalizedDescriptionKey:
+        if (error) *error = sSDDisplayServiceStalled ? SDDisplayStalledError()
+            : [NSError errorWithDomain:SDVDErrorDomain code:7
+                              userInfo:@{NSLocalizedDescriptionKey:
                           @"旧的镜像未能解除，显示配置仍处于过渡态，请稍后重试。"}];
         return NO;
     }
@@ -390,14 +473,21 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         if (cur) CGDisplayModeRelease(cur);
 
         if (!equivalent) {
-            CGDisplayConfigRef cfg = NULL;
-            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-                CGError me = CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, aligned, NULL);
-                if (me == kCGErrorSuccess) {
-                    CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-                } else {
-                    CGCancelDisplayConfiguration(cfg);
-                }
+            // 事务超时后 block 仍会留在队列中执行，模式引用由 block 自行释放，避免悬空。
+            CGDirectDisplayID phys = _physicalDisplayID;
+            CGDisplayModeRef target = (CGDisplayModeRef)CFRetain(aligned);
+            CGError me = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+                CGError r = CGConfigureDisplayWithDisplayMode(cfg, phys, target, NULL);
+                CFRelease(target);
+                return r;
+            });
+            if (me == kSDConfigTimeoutError) {
+                CGDisplayModeRelease(aligned);
+                if (error) *error = SDDisplayStalledError();
+                return NO;
+            }
+            if (me != kCGErrorSuccess) {
+                fprintf(stderr, "[SimpleDisplay] 对齐物理屏刷新率失败：%d\n", me);
             }
             usleep(200 * 1000);
         }
@@ -416,6 +506,11 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     // 上线注册与模式生效均为异步，合并为一次等待：读到期望的 2× 模式即视为就绪。
     // 自检：2× 背板是否存在
     if (![self verifyHiDPIExpectWidth:wantW]) {
+        if (sSDDisplayServiceStalled) {
+            // 显示服务已无响应：保留虚拟屏，不再提交任何拆除事务。
+            if (error) *error = SDDisplayStalledError();
+            return NO;
+        }
         if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:4
                                             userInfo:@{NSLocalizedDescriptionKey:
                           [NSString stringWithFormat:@"%u × %u 未能生成 2× 背板，系统会按 1× 满屏显示。",
@@ -434,20 +529,21 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
     // 镜像（带重试）
     CGError e = kCGErrorFailure;
     for (int attempt = 0; attempt < 5; attempt++) {
-        CGDisplayConfigRef cfg = NULL;
-        e = CGBeginDisplayConfiguration(&cfg);
-        if (e != kCGErrorSuccess) { usleep(500 * 1000); continue; }
-        e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, _virtualDisplayID);
-        if (e == kCGErrorSuccess) {
-            e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        } else {
-            CGCancelDisplayConfiguration(cfg);
-        }
-        if (e == kCGErrorSuccess) break;
+        CGDirectDisplayID phys = _physicalDisplayID;
+        CGDirectDisplayID vid = _virtualDisplayID;
+        e = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+            return CGConfigureDisplayMirrorOfDisplay(cfg, phys, vid);
+        });
+        if (e == kCGErrorSuccess || e == kSDConfigTimeoutError) break;
         usleep(700 * 1000);
     }
 
     if (e != kCGErrorSuccess) {
+        if (e == kSDConfigTimeoutError) {
+            // 显示服务已无响应：保留虚拟屏，不再提交拆除事务（同样会阻塞）。
+            if (error) *error = SDDisplayStalledError();
+            return NO;
+        }
         if (error) *error = [NSError errorWithDomain:SDVDErrorDomain code:5
                                             userInfo:@{NSLocalizedDescriptionKey:
                           [NSString stringWithFormat:@"镜像失败（错误码 %d）。", e]}];
@@ -520,21 +616,17 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 /// 期间物理屏没有同步源，画面会短暂变黑，甚至停留在无效时序上；
 /// 补建镜像仅涉及一次配置事务，耗时远低于重建。
 - (BOOL)repairMirror {
+    if (sSDDisplayServiceStalled) return NO;
     if (![self isVirtualDisplayIntact]) return NO;
     if (CGDisplayMirrorsDisplay(_physicalDisplayID) == _virtualDisplayID) return YES;
 
     for (int attempt = 0; attempt < 3; attempt++) {
-        CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) {
-            usleep(300 * 1000);
-            continue;
-        }
-        CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, _virtualDisplayID);
-        if (e == kCGErrorSuccess) {
-            e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        } else {
-            CGCancelDisplayConfiguration(cfg);
-        }
+        CGDirectDisplayID phys = _physicalDisplayID;
+        CGDirectDisplayID vid = _virtualDisplayID;
+        CGError e = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+            return CGConfigureDisplayMirrorOfDisplay(cfg, phys, vid);
+        });
+        if (e == kSDConfigTimeoutError) return NO;
         if (e == kCGErrorSuccess) {
             usleep(200 * 1000);
             if (CGDisplayMirrorsDisplay(_physicalDisplayID) == _virtualDisplayID) return YES;
@@ -578,6 +670,7 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 /// 此时不能视为已还原：紧接着释放虚拟屏会使物理屏指向已销毁的 displayID，
 /// WindowServer 在随后的显示重配中会卡在 fence 上，直至被看门狗终止，画面全黑。
 - (BOOL)unmirrorVirtualDisplayWithRetries:(int)tries {
+    if (sSDDisplayServiceStalled) return NO;
     for (int i = 0; i < tries; i++) {
         CGDirectDisplayID master = CGDisplayMirrorsDisplay(_physicalDisplayID);
         if (master == kCGNullDirectDisplay) return YES;        // 无镜像关系
@@ -586,18 +679,11 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
         if (![SDVirtualScreen isOurVirtualDisplay:master]) return YES;   // 非本工具创建，不处理
 
         // 必须使用物理屏 ID：虚拟屏为主屏时 CGMainDisplayID() 返回虚拟屏，会解除错误的对象
-        CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) {
-            usleep(250 * 1000);
-            continue;                                          // 事务无法开始，稍后重试
-        }
-
-        CGError e = CGConfigureDisplayMirrorOfDisplay(cfg, _physicalDisplayID, kCGNullDirectDisplay);
-        if (e == kCGErrorSuccess) {
-            e = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        } else {
-            CGCancelDisplayConfiguration(cfg);
-        }
+        CGDirectDisplayID phys = _physicalDisplayID;
+        CGError e = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+            return CGConfigureDisplayMirrorOfDisplay(cfg, phys, kCGNullDirectDisplay);
+        });
+        if (e == kSDConfigTimeoutError) return NO;             // 显示服务无响应，保留虚拟屏
         if (e != kCGErrorSuccess) {
             usleep(250 * 1000);
             continue;                                          // 提交失败，重新尝试
@@ -617,6 +703,11 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 }
 
 - (BOOL)teardown {
+    if (sSDDisplayServiceStalled) {
+        // 显示服务已无响应：拆除事务同样会阻塞，保留现状，等待用户重启。
+        // 未持有虚拟屏时视为已还原。
+        return _vd == nil;
+    }
     // 以 _vd 是否存在为判据：镜像事务已完成、_active 尚未置位的窗口期内，
     // 仅依据 _active 会误判为从未建屏，直接释放虚拟屏将留下悬空镜像。
     if (_vd && ![self unmirrorVirtualDisplayWithRetries:5]) {
@@ -644,13 +735,15 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
             CGDisplayModeRef target = SDCopyAlignedMode(_physicalDisplayID, wantHz);
             if (target && SDModesEquivalent(target, _savedPhysMode)) {
                 usleep(200 * 1000);
-                CGDisplayConfigRef cfg = NULL;
-                if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-                    if (CGConfigureDisplayWithDisplayMode(cfg, _physicalDisplayID, target, NULL) == kCGErrorSuccess) {
-                        CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-                    } else {
-                        CGCancelDisplayConfiguration(cfg);
-                    }
+                CGDirectDisplayID phys = _physicalDisplayID;
+                CGDisplayModeRef mode = (CGDisplayModeRef)CFRetain(target);
+                CGError e = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+                    CGError r = CGConfigureDisplayWithDisplayMode(cfg, phys, mode, NULL);
+                    CFRelease(mode);
+                    return r;
+                });
+                if (e != kCGErrorSuccess) {
+                    fprintf(stderr, "[SimpleDisplay] 还原物理屏模式失败：%d\n", e);
                 }
             }
             if (target) CGDisplayModeRelease(target);
@@ -691,16 +784,14 @@ static NSUInteger SDUnmirrorSlavesOf(CGDirectDisplayID master) {
     }
     if (slaves.count == 0) return 0;
 
-    CGDisplayConfigRef cfg = NULL;
-    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) return 0;
-    for (NSNumber *slave in slaves) {
-        CGConfigureDisplayMirrorOfDisplay(cfg, slave.unsignedIntValue, kCGNullDirectDisplay);
-    }
-    if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) != kCGErrorSuccess) {
-        CGCancelDisplayConfiguration(cfg);
-        return 0;
-    }
-    return slaves.count;
+    NSArray<NSNumber *> *snapshot = [slaves copy];
+    CGError e = SDCommitDisplayConfig(^CGError(CGDisplayConfigRef cfg) {
+        for (NSNumber *slave in snapshot) {
+            CGConfigureDisplayMirrorOfDisplay(cfg, slave.unsignedIntValue, kCGNullDirectDisplay);
+        }
+        return kCGErrorSuccess;
+    });
+    return e == kCGErrorSuccess ? slaves.count : 0;
 }
 
 + (NSUInteger)releaseDanglingMirrors {
