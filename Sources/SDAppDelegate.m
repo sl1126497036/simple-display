@@ -1,6 +1,6 @@
-//
-//  SDAppDelegate.m
-//
+/*
+ *  SDAppDelegate.m
+ */
 
 #import "SDAppDelegate.h"
 #import "SDDisplayInfo.h"
@@ -21,11 +21,13 @@
 extern BOOL gSDRequestSelfTest;   // 定义在 main.m
 extern BOOL gSDRequestDumpMenu;   // 定义在 main.m
 
-/// 在后台探测当前显示器的全部候选尺寸。
-///
-/// 探测在子进程中执行：
-///  1. 建屏为同步调用，单档 1~2 秒，置于主线程会阻塞菜单；
-///  2. 探测需反复创建与销毁虚拟屏，置于子进程可隔离失败，不影响正在使用的显示器。
+/*
+ * 在后台探测当前显示器的全部候选尺寸。
+ *
+ * 探测在子进程中执行：
+ *  1. 建屏为同步调用，单档 1~2 秒，置于主线程会阻塞菜单；
+ *  2. 探测需反复创建与销毁虚拟屏，置于子进程可隔离失败，不影响正在使用的显示器。
+ */
 static void SDRunProbeAll(CGDirectDisplayID did,
                           void (^onLine)(unsigned w, unsigned h, int result),
                           void (^onDone)(void)) {
@@ -71,10 +73,12 @@ static void SDRunProbeAll(CGDirectDisplayID did,
     });
 }
 
-/// 退出兜底：只解除指向本工具虚拟屏的镜像。
-///
-/// 强杀与崩溃不经过任何清理路径，物理屏会继续镜像一台已销毁的显示器。
-/// 用户自行配置的多屏镜像不在此列，不得一并解除。
+/*
+ * 退出兜底：只解除指向本工具虚拟屏的镜像。
+ *
+ * 强杀与崩溃不经过任何清理路径，物理屏会继续镜像一台已销毁的显示器。
+ * 用户自行配置的多屏镜像不在此列，不得一并解除。
+ */
 static void SDRestoreAtExit(void) {
     NSUInteger n = [SDVirtualScreen releaseOurMirrors];
     if (n > 0) {
@@ -82,10 +86,12 @@ static void SDRestoreAtExit(void) {
     }
 }
 
-/// 信号到主队列的桥接。
-///
-/// 信号处理函数中不能调用 CG API（非异步信号安全），
-/// 只能向管道写入一个字节，由主队列上的 dispatch source 接收后再执行实际还原。
+/*
+ * 信号到主队列的桥接。
+ *
+ * 信号处理函数中不能调用 CG API（非异步信号安全），
+ * 只能向管道写入一个字节，由主队列上的 dispatch source 接收后再执行实际还原。
+ */
 static int sSDSignalPipe[2] = { -1, -1 };
 
 static void SDSignalHandler(int sig) {
@@ -152,8 +158,10 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 
     CGDisplayRegisterReconfigurationCallback(SDReconfigCallback, (__bridge void *)self);
 
-    // 启动兜底：上次若被强杀或崩溃，物理屏可能仍在镜像一台已不存在的显示器，
-    // 整个显示配置处于半失效状态。先解除这类残留，再执行建屏。
+    /*
+     * 启动兜底：上次若被强杀或崩溃，物理屏可能仍在镜像一台已不存在的显示器，
+     * 整个显示配置处于半失效状态。先解除这类残留，再执行建屏。
+     */
     NSUInteger dangling = [SDVirtualScreen releaseDanglingMirrors];
     if (dangling > 0) {
         fprintf(stderr, "[SimpleDisplay] 启动兜底：解除 %lu 处悬空镜像\n", (unsigned long)dangling);
@@ -161,8 +169,10 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 
     [self installSignalHandlers];
 
-    // 显示器休眠会切断 DP 链路，唤醒后系统重建镜像关系，可能改掉虚拟屏的身份或时序。
-    // 唤醒与屏幕唤醒两个通知均接收，按标志去重。
+    /*
+     * 显示器休眠会切断 DP 链路，唤醒后系统重建镜像关系，可能改掉虚拟屏的身份或时序。
+     * 唤醒与屏幕唤醒两个通知均接收，按标志去重。
+     */
     NSNotificationCenter *wsnc = [NSWorkspace sharedWorkspace].notificationCenter;
     [wsnc addObserver:self selector:@selector(screensDidSleep:)
                  name:NSWorkspaceScreensDidSleepNotification object:nil];
@@ -198,11 +208,13 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
     if (gSDRequestDumpMenu) { [self dumpMenu]; exit(0); }
 }
 
-/// 注册 SIGTERM / SIGINT / SIGHUP。
-///
-/// 系统默认动作会直接结束进程，atexit 与 applicationWillTerminate 均不执行，
-/// 虚拟屏随进程销毁而消失，物理屏却仍在镜像已失效的 displayID，
-/// 系统随即在线重配显示，画面变黑。pkill 与注销均触发此路径。
+/*
+ * 注册 SIGTERM / SIGINT / SIGHUP。
+ *
+ * 系统默认动作会直接结束进程，atexit 与 applicationWillTerminate 均不执行，
+ * 虚拟屏随进程销毁而消失，物理屏却仍在镜像已失效的 displayID，
+ * 系统随即在线重配显示，画面变黑。pkill 与注销均触发此路径。
+ */
 - (void)installSignalHandlers {
     if (pipe(sSDSignalPipe) != 0) {
         fprintf(stderr, "[SimpleDisplay] 信号管道创建失败：%s\n", strerror(errno));
@@ -236,7 +248,7 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
     dispatch_resume(_signalSource);
 }
 
-/// 收到终止信号：交给正常退出流程，由 applicationShouldTerminate 决定能否退出。
+// 收到终止信号：交给正常退出流程，由 applicationShouldTerminate 决定能否退出。
 - (void)shutdownFromSignal {
     if (_terminating) return;
     _terminating = YES;
@@ -245,9 +257,11 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    // 退出会销毁虚拟屏。镜像未解除时物理屏随即悬空，WindowServer 在随后的显示重配中
-    // 停滞，直到看门狗终止进程（表现为全屏黑、会话注销、只能硬重启）。
-    // 因此退出前先完成还原；显示服务已无响应或镜像无法解除时取消退出，保持进程运行。
+    /*
+     * 退出会销毁虚拟屏。镜像未解除时物理屏随即悬空，WindowServer 在随后的显示重配中
+     * 停滞，直到看门狗终止进程（表现为全屏黑、会话注销、只能硬重启）。
+     * 因此退出前先完成还原；显示服务已无响应或镜像无法解除时取消退出，保持进程运行。
+     */
     if (_screen && ![_screen teardown]) {
         _terminating = NO;
         fprintf(stderr, "[SimpleDisplay] 镜像未能解除，取消退出\n");
@@ -261,8 +275,10 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
-    // 显示配置的还原已在 applicationShouldTerminate 中完成，此处不再提交事务：
-    // 此时虚拟屏已拆除，重复提交只会重新同步一次显示链路。
+    /*
+     * 显示配置的还原已在 applicationShouldTerminate 中完成，此处不再提交事务：
+     * 此时虚拟屏已拆除，重复提交只会重新同步一次显示链路。
+     */
     CGDisplayRemoveReconfigurationCallback(SDReconfigCallback, (__bridge void *)self);
     [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
 }
@@ -271,7 +287,7 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 
 #pragma mark - 显示器
 
-/// 当前操作对象。虚拟屏启用时主屏即虚拟屏，此时应继续指向原物理屏。
+// 当前操作对象。虚拟屏启用时主屏即虚拟屏，此时应继续指向原物理屏。
 - (CGDirectDisplayID)targetDisplay {
     if (_screen.active) return _screen.physicalDisplayID;
     return CGMainDisplayID();
@@ -308,14 +324,14 @@ static void SDReconfigCallback(CGDirectDisplayID did, CGDisplayChangeSummaryFlag
 
 #pragma mark - 休眠与唤醒
 
-/// 把一次唤醒自检的结论写入偏好设置。
+// 把一次唤醒自检的结论写入偏好设置。
 static void SDRecordWakeCheck(NSString *verdict) {
     [[NSUserDefaults standardUserDefaults] setObject:
         [NSString stringWithFormat:@"%@ %@", [NSDate date], verdict]
                                               forKey:@"SDLastWakeCheck"];
 }
 
-/// 唤醒后的状态时间线。登录界面的闪烁可能持续数秒，单次采样会遗漏中途的变化。
+// 唤醒后的状态时间线。登录界面的闪烁可能持续数秒，单次采样会遗漏中途的变化。
 static void SDAppendWakeTimeline(NSString *line) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     NSMutableArray *a = [[u arrayForKey:@"SDWakeTimeline"] mutableCopy];
@@ -334,14 +350,18 @@ static void SDAppendWakeTimeline(NSString *line) {
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"SDWakeTimeline"];
     [self recordWakeState:@"sleep"];
 
-    // 睡眠期间不修改显示配置：CGBeginDisplayConfiguration 会挂起，
-    // 直到唤醒才返回，屏幕可能停在半完成的配置上。
-    // 此处仅做标记，建屏留到唤醒之后。
+    /*
+     * 睡眠期间不修改显示配置：CGBeginDisplayConfiguration 会挂起，
+     * 直到唤醒才返回，屏幕可能停在半完成的配置上。
+     * 此处仅做标记，建屏留到唤醒之后。
+     */
     _rebuildOnWake = YES;
 }
 
-/// 显示器休眠会切断 DP 链路，唤醒后系统重新建立镜像，虚拟屏的身份、点尺寸或
-/// 镜像关系都可能被改动，画面表现为周期性闪烁。唤醒后按记录值重建一次。
+/*
+ * 显示器休眠会切断 DP 链路，唤醒后系统重新建立镜像，虚拟屏的身份、点尺寸或
+ * 镜像关系都可能被改动，画面表现为周期性闪烁。唤醒后按记录值重建一次。
+ */
 - (void)screensDidWake:(NSNotification *)note {
     SDRecordWakeCheck([NSString stringWithFormat:@"wake: %@", [_screen configurationDiagnostic]]);
     [self recordWakeState:@"t+0s"];
@@ -375,18 +395,22 @@ static void SDAppendWakeTimeline(NSString *line) {
 
     [self recordWakeState:@"wake+1.2s"];
 
-    // 唤醒后直接建屏，不等待登录完成。此时屏幕上只有登录界面，重建表现为一次切换；
-    // 若等桌面布局完成后再建屏，窗口会随整体重排，幅度明显大于一次切换。
+    /*
+     * 唤醒后直接建屏，不等待登录完成。此时屏幕上只有登录界面，重建表现为一次切换；
+     * 若等桌面布局完成后再建屏，窗口会随整体重排，幅度明显大于一次切换。
+     */
     _wakeBuildRetries = 0;
     [self buildForCurrentSession];
 }
 
-/// 按记录值建屏。
+// 按记录值建屏。
 - (void)buildForCurrentSession {
     if (_lastGoodSize.width < 320) return;
 
-    // 刚经历过显示睡眠：系统重建过显示管线，此时虚拟屏的时序已不可信，
-    // 即使自检通过也重建一次，重建过程即恢复手段。
+    /*
+     * 刚经历过显示睡眠：系统重建过显示管线，此时虚拟屏的时序已不可信，
+     * 即使自检通过也重建一次，重建过程即恢复手段。
+     */
     BOOL forced = _rebuildOnWake;
     _rebuildOnWake = NO;
 
@@ -397,9 +421,11 @@ static void SDAppendWakeTimeline(NSString *line) {
         return;
     }
 
-    // 虚拟屏本身正常、仅镜像关系丢失：补建一次镜像即可，无需销毁重建。
-    // 重建耗时超过 5 秒，期间物理屏没有同步源。唤醒路径仍按原设计整块重建，
-    // 该路径需要一次完整的显示管线重建，补建镜像不覆盖刷新率对齐。
+    /*
+     * 虚拟屏本身正常、仅镜像关系丢失：补建一次镜像即可，无需销毁重建。
+     * 重建耗时超过 5 秒，期间物理屏没有同步源。唤醒路径仍按原设计整块重建，
+     * 该路径需要一次完整的显示管线重建，补建镜像不覆盖刷新率对齐。
+     */
     if (!forced && _screen.active && [_screen repairMirror]) {
         SDRecordWakeCheck([NSString stringWithFormat:@"wake remirror %ux%u@%.2f (%@)",
                            (unsigned)_lastGoodSize.width, (unsigned)_lastGoodSize.height,
@@ -426,8 +452,10 @@ static void SDAppendWakeTimeline(NSString *line) {
                           [NSDate timeIntervalSinceReferenceDate] - buildStart,
                           _screen.active]);
 
-    // 唤醒后链路尚未就绪时建屏会失败，此时画面停留在原生分辨率。
-    // 稍后重试，最多两次。
+    /*
+     * 唤醒后链路尚未就绪时建屏会失败，此时画面停留在原生分辨率。
+     * 稍后重试，最多两次。
+     */
     if (!_screen.active && _wakeBuildRetries < 2) {
         _wakeBuildRetries++;
         [self recordWakeState:@"rebuild-retry"];
@@ -448,8 +476,10 @@ static NSString *const kSDLastWidth      = @"SDLastPointWidth";
 static NSString *const kSDLastHeight     = @"SDLastPointHeight";
 static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 
-/// 记录一组已生效的尺寸与刷新率，供下次启动恢复。
-/// 一并记录显示器身份：更换显示器后旧尺寸不再适用。
+/*
+ * 记录一组已生效的尺寸与刷新率，供下次启动恢复。
+ * 一并记录显示器身份：更换显示器后旧尺寸不再适用。
+ */
 - (void)rememberConfigurationForDisplay:(CGDirectDisplayID)physID size:(CGSize)size hz:(double)hz {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setObject:[SDProbeCache displayKeyForDisplay:physID] forKey:kSDLastDisplayKey];
@@ -466,8 +496,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     [u removeObjectForKey:kSDLastHz];
 }
 
-/// 启动时重建上次成功的组合。
-/// 显示器枚举在启动阶段尚未稳定，延迟 1.2 秒再建屏。
+/*
+ * 启动时重建上次成功的组合。
+ * 显示器枚举在启动阶段尚未稳定，延迟 1.2 秒再建屏。
+ */
 - (void)restoreLastConfiguration {
     if (_restoreAttempted) return;
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
@@ -488,8 +520,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
         }
         return;
     }
-    // 目标显示器尚未枚举（开机时外接显示器可能晚于进程启动）时直接返回，
-    // 由显示器接入回调再次触发。
+    /*
+     * 目标显示器尚未枚举（开机时外接显示器可能晚于进程启动）时直接返回，
+     * 由显示器接入回调再次触发。
+     */
     if (![key isEqualToString:[SDProbeCache displayKeyForDisplay:_info.displayID]]) return;
     _restoreAttempted = YES;
 
@@ -527,12 +561,16 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     _prefHz = hz;
 
     NSError *err = nil;
-    // 唤醒恢复使用强制重建：休眠后即使自检通过，系统也已重建过显示管线，
-    // 重建过程本身即恢复手段。
+    /*
+     * 唤醒恢复使用强制重建：休眠后即使自检通过，系统也已重建过显示管线，
+     * 重建过程本身即恢复手段。
+     */
     if (![_screen applyPointSize:size refreshRate:hz force:_wakeRecovering error:&err]) {
         fprintf(stderr, "APPLY FAIL: %s\n", err.localizedDescription.UTF8String);
-        // code 4 = 未获得 2× 背板。该结论对「该显示器 + 该尺寸」成立，
-        // 记录后该尺寸不再列出。
+        /*
+         * code 4 = 未获得 2× 背板。该结论对「该显示器 + 该尺寸」成立，
+         * 记录后该尺寸不再列出。
+         */
         if (err.code == 4) {
             [[SDProbeCache shared] setResult:SDProbeResultDegraded forDisplay:physID size:size];
         }
@@ -570,8 +608,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
         return;
     }
     if (![_screen teardown] && _screen.active) {
-        // 镜像未解除。保留当前状态，待后续时机重试；此处不能视为已关闭，
-        // 否则后续重建会在仍处于镜像状态的物理屏上继续操作。
+        /*
+         * 镜像未解除。保留当前状态，待后续时机重试；此处不能视为已关闭，
+         * 否则后续重建会在仍处于镜像状态的物理屏上继续操作。
+         */
         fprintf(stderr, "[SimpleDisplay] 解除镜像失败，显示配置仍指向虚拟屏\n");
         return;
     }
@@ -584,9 +624,11 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 
 #pragma mark - 提示
 
-/// 提示写入 stderr 并显示在菜单顶部，不弹出模态对话框。
-/// 显示配置失败时 WindowServer 可能已无响应：NSAlert 加载图标会触发 IconServices 失效，
-/// runModal 还会阻塞主线程。
+/*
+ * 提示写入 stderr 并显示在菜单顶部，不弹出模态对话框。
+ * 显示配置失败时 WindowServer 可能已无响应：NSAlert 加载图标会触发 IconServices 失效，
+ * runModal 还会阻塞主线程。
+ */
 - (void)showAlert:(NSString *)title info:(NSString *)info {
     fprintf(stderr, "ALERT: %s%s%s\n", title.UTF8String,
             info.length ? " | " : "", info.length ? info.UTF8String : "");
@@ -601,7 +643,7 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
 
 #pragma mark - 音量
 
-/// 将控件状态同步为 DDC 读取值。
+// 将控件状态同步为 DDC 读取值。
 - (void)syncVolumeUI {
     unsigned v = _ddc.volume;
     unsigned max = _ddc.maximum ? _ddc.maximum : 100;
@@ -616,10 +658,12 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     [self rebuildMenu];
 }
 
-/// 拖动期间只保留最新落点：写队列空闲时立即下发，写入进行中到达的落点不逐个下发，
-/// 待本次写入结束后取最新值继续。
-///
-/// 完成标志在写队列内复位，回显经主队列执行；回显执行时机不影响后续写入。
+/*
+ * 拖动期间只保留最新落点：写队列空闲时立即下发，写入进行中到达的落点不逐个下发，
+ * 待本次写入结束后取最新值继续。
+ *
+ * 完成标志在写队列内复位，回显经主队列执行；回显执行时机不影响后续写入。
+ */
 - (void)scheduleVolumeWrite:(unsigned)target {
     unsigned max = _ddc.maximum ? _ddc.maximum : 100;
     if (target > max) target = max;
@@ -704,8 +748,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     return NO;
 }
 
-/// 登录项记录 app 当前所在路径，仅在应用程序目录内注册。
-/// 从 build/ 或临时目录注册时，该目录被清理后登录项指向不存在的路径。
+/*
+ * 登录项记录 app 当前所在路径，仅在应用程序目录内注册。
+ * 从 build/ 或临时目录注册时，该目录被清理后登录项指向不存在的路径。
+ */
 - (BOOL)isInApplicationsFolder {
     NSString *bundle = [NSBundle mainBundle].bundlePath;
     NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
@@ -758,8 +804,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
             _screen.refreshRate];
 }
 
-/// 菜单栏图标：显示器轮廓；启用时轮廓内出现 2×2 像素块。
-/// 以 template image 提供，由系统按菜单栏明暗着色。
+/*
+ * 菜单栏图标：显示器轮廓；启用时轮廓内出现 2×2 像素块。
+ * 以 template image 提供，由系统按菜单栏明暗着色。
+ */
 - (NSImage *)statusBarIconActive:(BOOL)active {
     NSImage *icon = [NSImage imageWithSize:NSMakeSize(20, 20)
                                    flipped:NO
@@ -797,7 +845,7 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     return icon;
 }
 
-/// 音量行：标题 + 滑块 + 数值。菜单项用自定义视图承载，拖动即时生效。
+// 音量行：标题 + 滑块 + 数值。菜单项用自定义视图承载，拖动即时生效。
 - (NSMenuItem *)volumeMenuItem {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"音量" action:nil keyEquivalent:@""];
 
@@ -846,8 +894,10 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     menu.delegate = self;
 
     if ([SDVirtualScreen isDisplayServiceStalled]) {
-        // 显示服务已无响应：不再提供任何会提交显示配置事务的入口，
-        // 退出同样会在 applicationShouldTerminate 中取消，菜单只保留提示。
+        /*
+         * 显示服务已无响应：不再提供任何会提交显示配置事务的入口，
+         * 退出同样会在 applicationShouldTerminate 中取消，菜单只保留提示。
+         */
         NSMenuItem *st = [[NSMenuItem alloc] initWithTitle:@"显示服务无响应，请重启电脑"
                                                     action:nil keyEquivalent:@""];
         st.enabled = NO;
@@ -1085,7 +1135,7 @@ static NSString *const kSDLastHz         = @"SDLastRefreshRate";
     [self rebuildMenu];
 }
 
-/// 关闭虚拟屏时一并清除自动恢复记录。
+// 关闭虚拟屏时一并清除自动恢复记录。
 - (void)turnOffAction { [self forgetConfiguration]; [self turnOff]; }
 - (void)quitAction { [NSApp terminate:nil]; }   // 还原统一在 applicationShouldTerminate 中执行，避免重复
 
