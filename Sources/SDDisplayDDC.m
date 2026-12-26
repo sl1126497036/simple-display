@@ -3,6 +3,7 @@
 //
 
 #import "SDDisplayDDC.h"
+#import "SDVirtualScreen.h"
 
 #import <dlfcn.h>
 #import <IOKit/IOKitLib.h>
@@ -71,6 +72,7 @@ static NSError *SDDDCError(NSInteger code, NSString *reason) {
 /// 已持有的 handle 随之失效，之后的读写会静默失败；因此失败时必须重建。
 /// 调用方需持有 _lock，启动路径除外。
 - (BOOL)openChannel {
+    if ([SDVirtualScreen isDisplayServiceStalled]) return NO;
     if (_service) {
         CFRelease(_service);
         _service = NULL;
@@ -134,7 +136,7 @@ static NSError *SDDDCError(NSInteger code, NSString *reason) {
 
 /// 读取一个 VCP。驱动负责补 0x80|长度 与校验字节，载荷仅含操作码与参数。
 - (BOOL)readVCPOnce:(uint8_t)vcp current:(uint16_t *)current maximum:(uint16_t *)maximum {
-    if (!_service) return NO;
+    if (!_service || [SDVirtualScreen isDisplayServiceStalled]) return NO;
 
     uint8_t request[2] = { kSDOpGetVCP, vcp };
     IOReturn rq = _write(_service, kSDDDCChipAddress, kSDDDCDataAddress, request, sizeof request);
@@ -170,7 +172,7 @@ static NSError *SDDDCError(NSInteger code, NSString *reason) {
 }
 
 - (BOOL)writeVCPOnce:(uint8_t)vcp value:(uint16_t)value {
-    if (!_service) {
+    if (!_service || [SDVirtualScreen isDisplayServiceStalled]) {
         return NO;
     }
 

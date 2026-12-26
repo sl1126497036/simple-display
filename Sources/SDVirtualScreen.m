@@ -7,6 +7,7 @@
 #import "CGVirtualDisplayPrivate.h"
 
 #include <unistd.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -19,6 +20,14 @@ static const unsigned int kSDVendorID = 0x5344;
 
 // 本进程当前持有的虚拟屏。兜底清理仅解除指向该虚拟屏的镜像，不涉及其他显示器。
 static CGDirectDisplayID sSDOwnedVirtualDisplayID = 0;
+
+/*
+ * 显示服务停摆或镜像未解除时泄漏的虚拟屏，进程退出后由 OS 回收内存。
+ * 销毁虚拟屏会让物理屏指向已销毁的 displayID，WindowServer 在随后的显示重配中
+ * 卡在 fence 上直至被看门狗终止；因此停摆时不触发 CGVirtualDisplay 析构。
+ */
+static CGVirtualDisplay *sSDLeakedVirtualDisplays[8];
+static int sSDLeakedVirtualDisplayCount = 0;
 
 /*
  * 单次显示配置事务的等待上限（秒）。正常事务在 1 秒内完成（实测 0.3~0.9 秒）；
@@ -133,17 +142,25 @@ static NSData *SDRunSelf(NSString *a1, NSString *a2) {
     int fds[2];
     if (pipe(fds) != 0) return nil;
 
-    pid_t pid = fork();
-    if (pid == 0) {                      // 子进程
-        close(fds[0]);
-        dup2(fds[1], STDOUT_FILENO);
-        close(fds[1]);
-        execl(exe, exe, a1.UTF8String, a2.UTF8String, (char *)NULL);
-        _exit(127);
-    }
-    if (pid < 0) { close(fds[0]); close(fds[1]); return nil; }
+    /*
+     * 用 posix_spawn 而非 fork：本进程是 AppKit 多线程进程，fork 只复制调用线程，
+     * 其余线程持有的锁在子进程中可能仍处于被占用状态，fork 后到 exec 前的窗口期
+     * 存在死锁与状态不一致风险。posix_spawn 由系统完成 fork+exec，规避该问题。
+     */
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
 
+    char *argv[] = { (char *)exe, (char *)a1.UTF8String, (char *)a2.UTF8String, NULL };
+    pid_t pid = -1;
+    int sp = posix_spawn(&pid, exe, &actions, NULL, argv, NULL);
+    posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
+
+    if (sp != 0) { close(fds[0]); return nil; }
+
     NSMutableData *buf = [NSMutableData data];
     char tmp[8192];
     ssize_t n;
@@ -827,7 +844,15 @@ static void SDWaitVirtualOnline(CGDirectDisplayID vid, int tries) {
 
 - (void)dealloc {
     if (![self teardown]) {
-        // 对象即将销毁，镜像未解除时也只能释放虚拟屏；残留镜像由下次启动时的兜底清理收尾
+        /*
+         * 镜像未能解除（含显示服务停摆）：销毁虚拟屏会让物理屏指向已销毁的
+         * displayID，WindowServer 在随后的显示重配中卡在 fence 上直至被看门狗终止。
+         * 宁可泄漏对象（进程退出后由 OS 回收），也不触发 CGVirtualDisplay 析构；
+         * 残留镜像由下次启动时的 releaseDanglingMirrors 兜底清理。
+         */
+        if (_vd && sSDLeakedVirtualDisplayCount < 8) {
+            sSDLeakedVirtualDisplays[sSDLeakedVirtualDisplayCount++] = _vd;
+        }
         _vd = nil;
         sSDOwnedVirtualDisplayID = 0;
     }

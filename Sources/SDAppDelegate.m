@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include <unistd.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -39,19 +40,28 @@ static void SDRunProbeAll(CGDirectDisplayID did,
         int fds[2];
         if (pipe(fds) != 0) { onDone(); return; }
 
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(fds[0]);
-            dup2(fds[1], STDOUT_FILENO);
-            close(fds[1]);
-            char idbuf[24];
-            snprintf(idbuf, sizeof idbuf, "%u", did);
-            execl(exe, exe, "--probe-all", idbuf, "--no-cache", (char *)NULL);
-            _exit(127);
-        }
-        if (pid < 0) { close(fds[0]); close(fds[1]); onDone(); return; }
+        char idbuf[24];
+        snprintf(idbuf, sizeof idbuf, "%u", did);
 
+        /*
+         * 用 posix_spawn 而非 fork：本进程是 AppKit 多线程进程，fork 只复制调用线程，
+         * 其余线程持有的锁在子进程中可能仍处于被占用状态，存在死锁风险。
+         * posix_spawn 由系统完成 fork+exec，规避该问题。
+         */
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addclose(&actions, fds[0]);
+        posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&actions, fds[1]);
+
+        char *argv[] = { (char *)exe, "--probe-all", idbuf, "--no-cache", NULL };
+        pid_t pid = -1;
+        int sp = posix_spawn(&pid, exe, &actions, NULL, argv, NULL);
+        posix_spawn_file_actions_destroy(&actions);
         close(fds[1]);
+
+        if (sp != 0) { close(fds[0]); onDone(); return; }
+
         FILE *f = fdopen(fds[0], "r");
         if (f) {
             char buf[256];
